@@ -1,0 +1,13 @@
+# Core (install PyTorch via conda or pip for your CUDA version)
+# conda install pytorch torchvision pytorch-cuda=12.1 -c pytorch -c nvidia
+numpy
+scipy
+matplotlib
+Pillow
+tqdm
+
+# CT projection (ASTRA Toolbox - for data preparation only)
+# conda install -c astra-toolbox astra-toolbox
+
+# Distributed training
+python-hostlist

@@ -1,0 +1,34 @@
+# Data & weights
+*.npz
+*.npy
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.hdf5
+*.mat
+*.zip
+*.tar
+*.tar.gz
+
+# Results & outputs
+results/
+logs/
+outputs/
+checkpoints/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Sub-project git dirs (code kept, history dropped)
+fbpconvnet_pytorch/.git/
+roi-ct-cnn/.git/
