@@ -111,8 +111,6 @@ On real scanner data at normal dose, FORCE-Interior has the best PSNR, SSIM and 
 
 ## Code
 
-This repository holds the data pipeline, the dataloader of the prior and the inference script. Training and baselines are not included.
-
 ### Installation
 
 A CUDA GPU with 8 GB is enough; one slice takes 30–45 s. TIGRE has no prebuilt wheel and is built from source.
