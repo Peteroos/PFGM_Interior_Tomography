@@ -11,6 +11,36 @@ from torch.utils.data.sampler import Sampler
 
 from .augment import AugmentPipe
 
+# =============================================================================
+# HU normalization (THE FIX)
+# -----------------------------------------------------------------------------
+# The original code normalized with `hu / 2000 * 2 - 1` on *standard* HU
+# (water = 0), then clamped to [-1, 1]. Because every HU <= 0 maps to <= -1, it
+# was clamped onto the -1 floor: the trained prior could NOT represent negative
+# HU (fat ~ -100, lung / bowel gas / air down to -1024) and rendered them as
+# 0 HU. This is why FORCE looked "washed" in the [-160, 240] soft-tissue window.
+#
+# We instead map the full diagnostic HU range [HU_MIN, HU_MAX] linearly to
+# [-1, 1], so the prior covers the whole range including negative HU.
+#
+# IMPORTANT: inference MUST use the SAME constants:
+#     pix = (hu - HU_MIN) / (HU_MAX - HU_MIN) * 2 - 1      # hu  -> [-1, 1]
+#     hu  = (pix + 1) / 2 * (HU_MAX - HU_MIN) + HU_MIN     # pix -> hu
+# =============================================================================
+HU_MIN, HU_MAX = -1024.0, 3071.0
+
+
+def hu_to_norm(hu):
+    """HU -> [-1, 1] model domain (full diagnostic range; covers negative HU)."""
+    x = (hu - HU_MIN) / (HU_MAX - HU_MIN) * 2.0 - 1.0
+    return x.clamp(-1.0, 1.0) if torch.is_tensor(x) else np.clip(x, -1.0, 1.0)
+
+
+def norm_to_hu(x):
+    """[-1, 1] model domain -> HU."""
+    return (x + 1.0) / 2.0 * (HU_MAX - HU_MIN) + HU_MIN
+
+
 def augment_defaults():
     
     return dict(
@@ -50,9 +80,12 @@ def RadomGenerator(ndct, ldct):
 
 class MayoDataset(Dataset):
     def __init__(self, root, split='train', **augment_kwargs):
-        npz_files = glob.glob(os.path.join(root, '**', '*.npz'), recursive=True)
-        npy_files = glob.glob(os.path.join(root, '**', '*.npy'), recursive=True)
-        self.list = np.array(sorted(npz_files + npy_files))
+        # Accept pre-converted .npy/.npz OR raw DICOM (.IMA/.dcm) directly --
+        # no separate conversion step needed. DICOM is read + HU-rescaled on the fly.
+        files = []
+        for pat in ('*.npz', '*.npy', '*.IMA', '*.ima', '*.dcm', '*.DCM'):
+            files += glob.glob(os.path.join(root, '**', pat), recursive=True)
+        self.list = np.array(sorted(set(files)))
         self.data_len = len(self.list)
         self.split = split
         self.data_len = len(self.list)
@@ -61,6 +94,16 @@ class MayoDataset(Dataset):
         self.split = split
 
     def _load_sample(self, data_path):
+        low = data_path.lower()
+        if low.endswith('.ima') or low.endswith('.dcm'):
+            # Read DICOM directly and convert to HU (slope/intercept), same as
+            # convert_dicom_to_npy.py -- avoids the .npy pre-conversion step.
+            import pydicom
+            ds = pydicom.dcmread(data_path, force=True)
+            slope = float(getattr(ds, 'RescaleSlope', 1))
+            intercept = float(getattr(ds, 'RescaleIntercept', 0))
+            hu = ds.pixel_array.astype(np.float32) * slope + intercept
+            return hu, None
         data = np.load(data_path)
         if data_path.endswith('.npz'):
             ndct = data['ndct'].astype(np.float32)
@@ -71,9 +114,11 @@ class MayoDataset(Dataset):
     def __getitem__(self, index):
         data_path = self.list[index]
         ndct, ldct = self._load_sample(data_path)
-        ndct = self.transformer(ndct) / 2000.
+        # Map full diagnostic HU range [HU_MIN, HU_MAX] -> [0, 1] (covers
+        # negative HU, unlike the original /2000 which floored HU<=0).
+        ndct = (self.transformer(ndct) - HU_MIN) / (HU_MAX - HU_MIN)
         if ldct is not None:
-            ldct = self.transformer(ldct) / 2000.
+            ldct = (self.transformer(ldct) - HU_MIN) / (HU_MAX - HU_MIN)
 
         if self.split == 'train':
             ndct = ndct[None, ...]
@@ -159,9 +204,11 @@ class GeneralDistributedSampler(Sampler):
         self.epoch = epoch
 
 if __name__ == "__main__":
-    dataset = MayoDataset("/gpfs/u/scratch/DTIR/DTIRxnjn/data/mayo/fullImage/3mm", split="test")
+    # Smoke test: python -m dataset.mayo <dir with .npy/.npz/.IMA/.dcm slices>
+    import sys
+    dataset = MayoDataset(sys.argv[1], split="test")
     loader = torch.utils.data.DataLoader(dataset, batch_size=1)
-    # for i, (ndct, ldct) in enumerate(loader):
-    #     print(i, ndct.shape, ldct["x_cond"].shape)
-    for i, (ldct, path) in enumerate(loader):
-        print(i, ldct.shape, path)
+    for i, (img, path) in enumerate(loader):
+        print(i, tuple(img.shape), float(img.min()), float(img.max()), path[0])
+        if i == 3:
+            break

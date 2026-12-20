@@ -731,14 +731,55 @@ def OS_SART(u0, p, H, H_t, views, w=1.0, max_iter=1, group=16, u_ones=None, p_on
 
     return u
 
+# =============================================================================
+# Normalization (must match the re-trained prior, see force_retrain/dataset/mayo.py)
+# -----------------------------------------------------------------------------
+# The prior now maps the full diagnostic HU range [HU_MIN, HU_MAX] -> [-1, 1],
+# so it can represent negative HU (fat / lung / air).  The physical HU<->mu
+# calibration mu = MU_WATER * (1 + HU/1000) is unchanged; only the [-1,1] model
+# encoding changed.  pix2atten / atten2pix are kept as EXACT inverses (no clip)
+# so the OS-SART data-consistency loop stays stable.
+# =============================================================================
+HU_MIN, HU_MAX = -1024.0, 3071.0
+MU_WATER = 0.0192
+
+
+def norm_to_hu(x):
+    """[-1, 1] model domain -> HU (clamped to the trained range)."""
+    if th.is_tensor(x):
+        x = x.clamp(-1.0, 1.0)
+    else:
+        x = np.clip(x, -1.0, 1.0)
+    return (x + 1.0) / 2.0 * (HU_MAX - HU_MIN) + HU_MIN
+
+
+def hu_to_norm(hu):
+    """HU -> [-1, 1] model domain (clamped)."""
+    x = (hu - HU_MIN) / (HU_MAX - HU_MIN) * 2.0 - 1.0
+    return x.clamp(-1.0, 1.0) if th.is_tensor(x) else np.clip(x, -1.0, 1.0)
+
+
 def pix2atten(x):
-    y = (x + 1) / 2 * 2000 - 1024
-    y = y / 1000 * 0.0192 + 0.0192
-    return y
+    # pix -> HU (unclipped, exact) -> linear attenuation
+    hu = (x + 1.0) / 2.0 * (HU_MAX - HU_MIN) + HU_MIN
+    return hu / 1000.0 * MU_WATER + MU_WATER
 
 def atten2pix(y):
-    x = (y - 0.0192) / 0.0192 * 1000 + 1024
-    x = x / 2000 * 2 - 1
+    # linear attenuation -> HU (unclipped, exact) -> pix
+    hu = (y - MU_WATER) / MU_WATER * 1000.0
+    return (hu - HU_MIN) / (HU_MAX - HU_MIN) * 2.0 - 1.0
+
+
+def _gaussian_blur(x, sigma):
+    """Separable Gaussian low-pass on (B,1,H,W). Used for frequency-decoupled DC."""
+    if sigma <= 0:
+        return x
+    radius = max(1, int(3.0 * sigma))
+    coords = th.arange(-radius, radius + 1, device=x.device, dtype=x.dtype)
+    k = th.exp(-(coords ** 2) / (2.0 * sigma ** 2)); k = k / k.sum()
+    kx = k.view(1, 1, 1, -1); ky = k.view(1, 1, -1, 1)
+    x = th.nn.functional.conv2d(x, kx, padding=(0, radius))
+    x = th.nn.functional.conv2d(x, ky, padding=(radius, 0))
     return x
 
 
@@ -796,8 +837,18 @@ class EDMSampler:
         return c_out
 
     def sample2(self, shape, condition_kwargs, input=None, t_start=1.0, model_kwargs=None, device=None, dtype=None, steps=None, solver="euler",
-               alpha=1, stochastic=False, S_churn=0, S_min=0, S_max=float('inf'), S_noise=1):
-        """Perform sampling using the SDE to generate data."""
+               alpha=1, stochastic=False, S_churn=0, S_min=0, S_max=float('inf'), S_noise=1, use_dc=True, use_momentum=True,
+               freq_decouple=False, fd_sigma=2.0, fd_weight=1.0, support_mask=None, support_value=None,
+               support_end=0.0, support_weight=1.0):
+        """Perform sampling using the SDE to generate data.
+
+        support_mask/support_value: optional hard support constraint (known body
+        contour). After each DC+TV step the denoised estimate is projected onto
+        {x : x = support_value outside the mask} (e.g. air outside the optically
+        measured body contour).
+        support_end: release the support constraint once the remaining progress
+        (1 - step_index) drops to <= support_end, letting the prior refine the ROI
+        freely in the final steps (0.0 = keep the constraint on every step)."""
         device = next(self.model.parameters()).device if device is None else device
         dtype = next(self.model.parameters()).dtype if dtype is None else dtype
         steps = self.sde.N if steps is None else steps
@@ -857,20 +908,30 @@ class EDMSampler:
                 denoised = self.update(x_hat / s_hat, sigma_hat, dtype, model_kwargs).to(th.float64)
                 if i == 0:
                     u_prev = denoised
-                if (1 - step_indices[i]) > condition_kwargs["condition_end"]:
+                if use_dc and (1 - step_indices[i]) > condition_kwargs["condition_end"]:
+                    x_prior = denoised                       # (#2) prior estimate before DC
                     denoised = conditioning(u_prev, denoised, **condition_kwargs)
+                    if freq_decouple:
+                        # Keep the data-consistent estimate, and ADD a controlled amount of
+                        # the high-freq detail the generative prior carries but OS-SART
+                        # smoothed away (perception knob; fd_weight=0 -> exact baseline).
+                        high_prior = x_prior - _gaussian_blur(x_prior, fd_sigma)
+                        high_dc = denoised - _gaussian_blur(denoised, fd_sigma)
+                        denoised = denoised + fd_weight * (high_prior - high_dc)
                     if not condition_kwargs['tv_denoise'] == "None":
                         # denoised = cp_tv_aniso_denoise(denoised, lambda_tv=condition_kwargs["lambda_tv"], n_iter=condition_kwargs["tv_iter"])
                         if condition_kwargs['tv_denoise'] == "tv":
                             denoised = Chambolle_Pock_TV(denoised, condition_kwargs["lambda_tv"], condition_kwargs["tv_iter"])
                         elif condition_kwargs['tv_denoise'] == "tgv":
                             denoised = tgv_denoise_pd(denoised, condition_kwargs["lambda_tv"], condition_kwargs["alpha"], 12, condition_kwargs["tv_iter"])
-                    t_new = (1.0 + np.sqrt(1.0 + 4.0 * t_old ** 2)) / 2.0
-                    denoised = denoised + (t_old - 1.0) / t_new * (denoised - u_prev)
-                # else:
-                #     denoised = conditioning()
+                    if use_momentum:
+                        t_new = (1.0 + np.sqrt(1.0 + 4.0 * t_old ** 2)) / 2.0
+                        denoised = denoised + (t_old - 1.0) / t_new * (denoised - u_prev)
+                        t_old = t_new
+                if support_mask is not None and (1 - step_indices[i]) > support_end:
+                    ext = (1 - support_mask) * support_weight   # soft pull toward air outside body
+                    denoised = denoised * (1 - ext) + support_value * ext
                 u_prev = denoised
-                t_old = t_new
                 d_cur = (sigma_prime_hat / sigma_hat + s_prime_hat / s_hat) * x_hat - sigma_prime_hat * s_hat / sigma_hat * denoised
                 x_tmp = x_hat + alpha * h * d_cur
                 t_tmp = t_hat + alpha * h
@@ -886,6 +947,9 @@ class EDMSampler:
                     denoised = self.update(x_tmp / s_tmp, sigma_tmp, dtype, model_kwargs).to(th.float64)
                     # if (1 - step_indices[i]) > 0.1:
                     # denoised = conditioning(u_prev, denoised, **condition_kwargs)
+                    if support_mask is not None and (1 - step_indices[i]) > support_end:
+                        ext = (1 - support_mask) * support_weight
+                        denoised = denoised * (1 - ext) + support_value * ext
                     d_tmp = (sigma_prime_tmp / sigma_tmp + s_prime_tmp / s_tmp) * x_tmp - sigma_prime_tmp * s_tmp / sigma_tmp * denoised
                     x_next = x_hat + h * ((1 - 1 / (2 * alpha)) * d_cur + 1 / (2 * alpha) * d_tmp)
 

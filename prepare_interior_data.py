@@ -1,240 +1,165 @@
 #!/usr/bin/env python3
-"""Prepare interior tomography test data from Mayo 3mm CT slices.
+"""Simulate interior-tomography measurements from full-dose CT slices.
 
-For every input CT slice (.npy in HU), this script:
-  1. Maps HU -> [-1, 1] using the *same* normalisation as ``dataset/mayo.py``
-     (i.e. ``hu / 2000.0 * 2.0 - 1.0`` clipped to ``[-1, 1]``).
-  2. Converts the [-1, 1] image to linear attenuation using exactly
-     ``diffusion.edm.pix2atten`` (this is the calibration the FORCE
-     conditioning loop assumes internally).
-  3. Simulates a truncated parallel-beam sinogram with ASTRA -- this is the
-     "interior tomography" measurement (clean projections, narrow detector).
-  4. Runs OS-SART for a few iterations inside the ROI mask to obtain a quick
-     initial reconstruction (``x_init``), used as the FORCE starting image.
-  5. Saves an .npz per slice:
-        ndct        : (H, W) float32, HU image (ground truth).
-        sino_trunc  : (V, det_count_roi) float32, attenuation-domain sinogram
-                      (the FORCE conditioning consumes exactly this domain).
-        x_init_pix  : (H, W) float32, FORCE-ready ROI SART recon in [-1, 1].
-                      Outside the ROI mask the value is -1 (air baseline).
-        x_init_hu   : (H, W) float32, HU view of x_init_pix (for plots).
-        roi_mask    : (H, W) uint8, circular ROI mask.
+For every ground-truth slice one ``.npz`` is written with everything
+``test_interior_force.py`` needs:
 
-Sibling ``geometry.json`` records the projection geometry so test scripts can
-rebuild the operator without having to re-pass all flags.
+    ndct        (512, 512) float32   ground-truth image, HU
+    sino_trunc  (V, 2R)    float32   ROI-truncated parallel-beam sinogram (ASTRA);
+                                     used by the per-step data consistency
+    roi_mask    (512, 512) uint8     interior ROI disk (radius R)
+    x_init_hu   (512, 512) float32   full-FOV OS-SART reconstruction (TIGRE), HU;
+                                     the FORCE-Interior warm start
+    x_init_pix  (512, 512) float32   the same image in the prior's [-1, 1] domain
 
-Example:
-    python prepare_interior_data.py \
-        --input_dir ./data/mayo_npy_3mm \
-        --output_dir ./data/interior_3mm \
-        --patients L333,L506 \
-        --image_size 512 --num_views 720 \
-        --det_count 736 --roi_radius_px 128 \
-        --sart_iter 5 --sart_subsets 16 \
-        --astra_proj_type cuda
+The warm start is reconstructed on the whole 512 x 512 grid, not only inside
+the ROI: restricting the update to the ROI pushes the attenuation of tissue
+outside the ROI into the ROI and biases it. A ``geometry.json`` describing the
+acquisition is written next to the patient folders; the inference script reads
+the geometry from it.
+
+Input layout (HU values):
+    <src>/<patient>/<slice>.npy      raw HU array, or
+    <src>/<patient>/<slice>.npz      with an 'ndct' key
+
+Examples
+--------
+    # paper setting: ROI radius 128 px, I0 = 1e6 photons per detector bin
+    python prepare_interior_data.py --src data/mayo_npy --dst data/interior_r128_1e6
+
+    # other radii / noiseless
+    python prepare_interior_data.py --src data/mayo_npy --dst data/interior_r096_1e6 --radius 96
+    python prepare_interior_data.py --src data/mayo_npy --dst data/interior_r128 --I0 0
 """
 import argparse
 import glob
 import json
 import os
-import sys
 
 import numpy as np
 import torch as th
-from tqdm import tqdm
 
-from diffusion.edm import pix2atten, atten2pix
-from utils.interior_ct import InteriorRadon2D, make_fov_mask, make_roi_mask
-
-
-def hu_to_pix(hu: np.ndarray) -> np.ndarray:
-    """HU -> [-1, 1] pixel domain (matches `dataset/mayo.py`)."""
-    return np.clip(hu.astype(np.float32) / 2000.0 * 2.0 - 1.0, -1.0, 1.0)
+from config import (IMAGE_SIZE, NUM_VIEWS, DET_COUNT, DET_SPACING, ANGLE_MAX,
+                    ROI_RADIUS_PX, I0, ASTRA_PROJ_TYPE, MU_WATER, SART_ITER,
+                    SART_BLOCK, PRIOR_HU_MIN, PRIOR_HU_MAX)
+from utils.imio import save_png
+from utils.interior_ct import InteriorRadon2D, make_fov_mask
 
 
-def pix_to_hu(pix: np.ndarray) -> np.ndarray:
-    """[-1, 1] pixel domain -> HU."""
-    return (np.clip(pix.astype(np.float32), -1.0, 1.0) + 1.0) / 2.0 * 2000.0
+def hu_to_mu(hu):
+    return hu / 1000.0 * MU_WATER + MU_WATER
 
 
-def os_sart_pix(operator: InteriorRadon2D,
-                p: th.Tensor,
-                x_pix0: th.Tensor,
-                n_iter: int,
-                n_subsets: int,
-                mask: th.Tensor,
-                p_ones: th.Tensor,
-                u_ones_per_subset: th.Tensor) -> th.Tensor:
-    """OS-SART operating in pixel domain (uses pix2atten/atten2pix internally).
+def mu_to_hu(mu):
+    return (mu - MU_WATER) / MU_WATER * 1000.0
 
-    The update rule is the standard SART update, but applied to attenuation:
-        mu <- mu + w * H^T( (p - H(mu)) / p_ones ) / u_ones
-    then converted back to pixel domain.  ``mask`` (in pixel domain) gates the
-    update so updates only happen inside the ROI.
-    """
-    eps = th.finfo(x_pix0.dtype).eps
-    num_views = operator.num_views
-    views_all = th.arange(num_views)
 
-    mu = pix2atten(x_pix0).clone()
-    mask_dtype = mu.dtype
-    mask_a = mask.to(mask_dtype)
+def hu_to_pix(hu):
+    """HU -> the prior's [-1, 1] domain."""
+    return np.clip((hu.astype(np.float32) - PRIOR_HU_MIN) /
+                   (PRIOR_HU_MAX - PRIOR_HU_MIN) * 2.0 - 1.0, -1.0, 1.0).astype(np.float32)
 
-    p_ones = p_ones.clamp_min(eps)
-    u_ones_per_subset = u_ones_per_subset.clamp_min(eps)
 
-    for _ in range(n_iter):
-        for s in range(n_subsets):
-            view_ids = views_all[s::n_subsets]
-            p_subset = p[:, :, s::n_subsets].contiguous()
-            p_proj = operator.forward(mu, view_ids)
-            resid = (p_subset - p_proj) / p_ones[:, :, s::n_subsets]
-            back = operator.backward(resid, view_ids) / u_ones_per_subset
-            mu = mu + back * mask_a
-    return atten2pix(mu)
+def poisson_sino(p, i0, rng):
+    """Photon-counting noise on a line-integral sinogram."""
+    counts = np.maximum(rng.poisson(np.maximum(i0 * np.exp(-p), 1e-3)), 1.0)
+    return (-np.log(counts / i0)).astype(np.float32)
+
+
+def load_gt(path):
+    if path.endswith(".npy"):
+        return np.load(path).astype(np.float32)
+    return np.load(path)["ndct"].astype(np.float32)
 
 
 def main():
-    args = parse_args()
-    if args.device == "cuda" and not th.cuda.is_available():
-        print("  [WARN] CUDA not available -> using CPU + astra 'linear'", file=sys.stderr)
-        args.device = "cpu"
-        args.astra_proj_type = "linear"
-    device = th.device(args.device)
-    print(f"[prepare_interior_data] device = {device}, astra = {args.astra_proj_type}")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", required=True, help="dir of <patient>/<slice>.npy|.npz (HU)")
+    ap.add_argument("--dst", required=True, help="output dataset dir")
+    ap.add_argument("--radius", type=int, default=ROI_RADIUS_PX, help="ROI radius in pixels")
+    ap.add_argument("--I0", type=float, default=I0,
+                    help="photons per detector bin; 0 = noiseless")
+    ap.add_argument("--patients", default="",
+                    help="comma-separated patient folders to use (default: all)")
+    ap.add_argument("--num_slices", type=int, default=0, help="0 = all")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--no_png", action="store_true", help="skip the ground-truth PNGs")
+    ap.add_argument("--view", choices=["roi", "full"], default="roi")
+    args = ap.parse_args()
 
-    os.makedirs(args.output_dir, exist_ok=True)
+    import tigre
+    import tigre.algorithms as algs
 
-    # Geometry --------------------------------------------------------------
-    det_count_roi = 2 * args.roi_radius_px  # exactly captures rays through ROI
-    op = InteriorRadon2D(
-        image_size=args.image_size,
-        num_views=args.num_views,
-        det_count=args.det_count,
-        det_count_roi=det_count_roi,
-        det_spacing=1.0,
-        angle_max=np.pi,
-        astra_proj_type=args.astra_proj_type,
-        device=device,
-    )
+    R = args.radius
+    det_roi = 2 * R
+    dev = th.device(args.device if th.cuda.is_available() else "cpu")
+    proj_type = ASTRA_PROJ_TYPE if dev.type == "cuda" else "linear"
+    rng = np.random.default_rng(args.seed)
+    angles = np.linspace(0.0, ANGLE_MAX, NUM_VIEWS, endpoint=False).astype(np.float32)
 
-    fov_mask = make_fov_mask(args.image_size, args.image_size // 2,
-                             device=device).to(th.float32)
-    roi_mask = make_roi_mask(args.image_size, args.roi_radius_px,
-                             device=device).to(th.float32)
+    # ASTRA operator: simulates the truncated measurement used for data consistency
+    op = InteriorRadon2D(IMAGE_SIZE, NUM_VIEWS, DET_COUNT, det_roi, DET_SPACING,
+                         ANGLE_MAX, proj_type, dev)
+    fov_mask = make_fov_mask(IMAGE_SIZE, IMAGE_SIZE // 2, device=dev).to(th.float32)
 
-    meta = dict(
-        image_size=args.image_size,
-        num_views=args.num_views,
-        det_count=args.det_count,
-        det_count_roi=det_count_roi,
-        roi_radius_px=args.roi_radius_px,
-        angle_max=float(np.pi),
-        det_spacing=1.0,
-        astra_proj_type=args.astra_proj_type,
-    )
-    with open(os.path.join(args.output_dir, "geometry.json"), "w") as f:
-        json.dump(meta, f, indent=2)
-    print(f"  geometry saved -> {os.path.join(args.output_dir, 'geometry.json')}")
+    # TIGRE geometry: full-FOV OS-SART from the truncated (central 2R bins) data
+    g = tigre.geometry(mode="parallel", nVoxel=np.array([1, IMAGE_SIZE, IMAGE_SIZE]))
+    g.nDetector = np.array([1, det_roi])
+    g.dDetector = np.array([1.0, 1.0])
+    g.sDetector = g.nDetector * g.dDetector
 
-    # Pre-compute OS-SART normalisation factors once.
-    views_all = th.arange(args.num_views)
-    ones_img = th.ones(1, 1, args.image_size, args.image_size,
-                       device=device, dtype=th.float32)
-    p_ones = op.forward(ones_img, views_all)
-    ones_p = th.ones_like(p_ones)
-    u_ones_full = op.backward(ones_p, views_all)
-    u_ones_per_subset = (u_ones_full / args.sart_subsets)
+    yy, xx = np.mgrid[0:IMAGE_SIZE, 0:IMAGE_SIZE]
+    c = (IMAGE_SIZE - 1) / 2.0
+    roi = (np.sqrt((yy - c) ** 2 + (xx - c) ** 2) <= R).astype(np.uint8)
 
-    # Patient selection -----------------------------------------------------
-    patients = [p.strip() for p in args.patients.split(",") if p.strip()]
-    print(f"  patients = {patients}")
+    os.makedirs(args.dst, exist_ok=True)
+    with open(os.path.join(args.dst, "geometry.json"), "w") as f:
+        json.dump(dict(image_size=IMAGE_SIZE, num_views=NUM_VIEWS, det_count=DET_COUNT,
+                       det_count_roi=det_roi, roi_radius_px=R, angle_max=ANGLE_MAX,
+                       det_spacing=DET_SPACING, I0=args.I0,
+                       sart_iter=SART_ITER, sart_block=SART_BLOCK), f, indent=2)
 
-    file_list = []
-    for pat in patients:
-        pat_dir = os.path.join(args.input_dir, pat)
-        if not os.path.isdir(pat_dir):
-            print(f"  [WARN] missing patient dir: {pat_dir}", file=sys.stderr)
-            continue
-        files = sorted(glob.glob(os.path.join(pat_dir, "*.npy")))
-        if args.max_per_patient > 0 and len(files) > args.max_per_patient:
-            step = max(1, len(files) // args.max_per_patient)
-            files = files[::step][: args.max_per_patient]
-        for f in files:
-            file_list.append((pat, f))
+    files = sorted(glob.glob(os.path.join(args.src, "*", "*.np[yz]")))
+    if args.patients:
+        keep = {p.strip() for p in args.patients.split(",")}
+        files = [f for f in files if os.path.basename(os.path.dirname(f)) in keep]
+    if not files:
+        raise SystemExit(f"no slices found under {args.src}/<patient>/*.npy|.npz")
+    if args.num_slices > 0:
+        files = files[:args.num_slices]
+    dose = f"I0={args.I0:.0e}" if args.I0 > 0 else "noiseless"
+    print(f"[prepare] {len(files)} slices | radius={R}px (measured bins={det_roi}) | {dose}")
 
-    if not file_list:
-        raise RuntimeError(f"No slices found under {args.input_dir} for {patients}")
+    for i, f in enumerate(files):
+        gt = load_gt(f)
 
-    print(f"  total slices = {len(file_list)}")
+        # (1) truncated sinogram for the per-step data consistency
+        mu_t = th.from_numpy(hu_to_mu(gt))[None, None].to(dev).float() * fov_mask
+        sino = op.forward(mu_t, th.arange(NUM_VIEWS)).cpu().numpy()[0, 0].astype(np.float32)
 
-    # Loop ------------------------------------------------------------------
-    for pat, fpath in tqdm(file_list, desc="prepare"):
-        out_pat_dir = os.path.join(args.output_dir, pat)
-        os.makedirs(out_pat_dir, exist_ok=True)
-        out_name = os.path.splitext(os.path.basename(fpath))[0] + ".npz"
-        out_path = os.path.join(out_pat_dir, out_name)
-        if os.path.exists(out_path) and not args.overwrite:
-            continue
+        # (2) full-FOV OS-SART warm start (30 iterations, 16 ordered subsets)
+        mu_vol = np.clip(hu_to_mu(gt), 0.0, None)[None]
+        sino_tigre = tigre.Ax(mu_vol, g, angles)
+        if args.I0 > 0:
+            sino = poisson_sino(sino, args.I0, rng)
+            sino_tigre = poisson_sino(sino_tigre, args.I0, rng)
+        rec = algs.ossart(sino_tigre, g, angles, SART_ITER,
+                          blocksize=SART_BLOCK, verbose=False)[0]
+        x_init_hu = np.clip(mu_to_hu(rec), PRIOR_HU_MIN, PRIOR_HU_MAX).astype(np.float32)
 
-        hu = np.load(fpath).astype(np.float32)
-        if hu.shape != (args.image_size, args.image_size):
-            print(f"  [SKIP] {fpath}: unexpected shape {hu.shape}", file=sys.stderr)
-            continue
-
-        x_pix = hu_to_pix(hu)
-        x_pix_t = th.from_numpy(x_pix)[None, None].to(device)
-        mu_t = pix2atten(x_pix_t) * fov_mask    # restrict to scanner FoV
-
-        # 1. simulate truncated sinogram (clean: no noise)
-        with th.no_grad():
-            p_trunc = op.forward(mu_t)          # (1,1,V,det_count_roi)
-
-        # 2. ROI-masked OS-SART initial reconstruction in pixel domain
-        x_init_pix_t = th.full_like(x_pix_t, -1.0)  # outside ROI = air baseline
-        with th.no_grad():
-            x_init_pix_t = os_sart_pix(
-                op, p_trunc, x_init_pix_t,
-                n_iter=args.sart_iter, n_subsets=args.sart_subsets,
-                mask=roi_mask, p_ones=p_ones, u_ones_per_subset=u_ones_per_subset,
-            )
-        x_init_pix = x_init_pix_t.detach().cpu().numpy()[0, 0]
-        # Reset outside-ROI to -1 (the FORCE prior fills it during sampling).
-        roi_np = roi_mask.cpu().numpy()[0, 0]
-        x_init_pix = np.where(roi_np > 0, x_init_pix, -1.0).astype(np.float32)
-        x_init_hu = pix_to_hu(x_init_pix)
-
-        np.savez_compressed(
-            out_path,
-            ndct=hu.astype(np.float32),
-            sino_trunc=p_trunc.detach().cpu().numpy()[0, 0].astype(np.float32),
-            x_init_pix=x_init_pix,
-            x_init_hu=x_init_hu.astype(np.float32),
-            roi_mask=roi_np.astype(np.uint8),
-        )
+        pat = os.path.basename(os.path.dirname(f))
+        os.makedirs(os.path.join(args.dst, pat), exist_ok=True)
+        out = os.path.join(args.dst, pat, os.path.splitext(os.path.basename(f))[0] + ".npz")
+        np.savez(out, ndct=gt, sino_trunc=sino, roi_mask=roi,
+                 x_init_hu=x_init_hu, x_init_pix=hu_to_pix(x_init_hu))
+        if not args.no_png:
+            save_png(out[:-4] + "_gt.png", gt, roi, view=args.view)
+        if (i + 1) % 10 == 0 or i == 0:
+            print(f"  [{i + 1}/{len(files)}] {pat}/{os.path.basename(out)}", flush=True)
 
     op.clear_cache()
-    print("[prepare_interior_data] DONE")
-
-
-def parse_args():
-    p = argparse.ArgumentParser()
-    p.add_argument("--input_dir", default="./data/mayo_npy_3mm")
-    p.add_argument("--output_dir", default="./data/interior_3mm")
-    p.add_argument("--patients", default="L333,L506",
-                   help="comma-separated list of patient folders to process")
-    p.add_argument("--image_size", type=int, default=512)
-    p.add_argument("--num_views", type=int, default=720)
-    p.add_argument("--det_count", type=int, default=736)
-    p.add_argument("--roi_radius_px", type=int, default=128)
-    p.add_argument("--sart_iter", type=int, default=5)
-    p.add_argument("--sart_subsets", type=int, default=16)
-    p.add_argument("--device", default="cuda")
-    p.add_argument("--astra_proj_type", default="cuda",
-                   choices=["cuda", "linear"])
-    p.add_argument("--max_per_patient", type=int, default=0)
-    p.add_argument("--overwrite", action="store_true")
-    return p.parse_args()
+    print(f"[prepare] done -> {args.dst}")
 
 
 if __name__ == "__main__":

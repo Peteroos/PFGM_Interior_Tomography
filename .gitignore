@@ -1,34 +1,18 @@
-# Data & weights
-*.npz
-*.npy
-*.pth
-*.pt
-*.ckpt
-*.h5
-*.hdf5
-*.mat
-*.zip
-*.tar
-*.tar.gz
-
-# Results & outputs
-results/
-logs/
-outputs/
-checkpoints/
-
-# Python
 __pycache__/
 *.pyc
-*.pyo
 .ipynb_checkpoints/
-
-# IDE
 .idea/
 .vscode/
-*.swp
-*.swo
 
-# Sub-project git dirs (code kept, history dropped)
-fbpconvnet_pytorch/.git/
-roi-ct-cnn/.git/
+# Model weights are not in git (see README, "Weights").
+checkpoints/
+*.pth
+*.pt
+
+# Data and outputs. Mayo / AAPM slices are covered by their data use agreement,
+# so neither they nor anything derived from them is redistributed here.
+data/
+examples/
+results/
+*.npy
+*.npz

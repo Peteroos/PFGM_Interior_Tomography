@@ -95,6 +95,15 @@ class InteriorRadon2D:
         self._det_lo = (self.det_count - self.det_count_roi) // 2
         self._det_hi = self._det_lo + self.det_count_roi
 
+        # Eccentric-ROI truncation state (off-centre ROI). When ``_ecc`` is
+        # False the operator uses the fixed central window above (a centred
+        # ROI); ``set_roi_center`` switches to a per-view detector window that
+        # tracks an off-centre ROI, represented as a full-width masked sinogram.
+        self.roi_radius_px = self.det_count_roi // 2
+        self._ecc = False
+        self._ecc_center = (0.0, 0.0)
+        self._ecc_mask = None  # (num_views, det_count) float32
+
         # Master angle table; subsets index into this.
         self.angles_all = np.linspace(
             0.0, self.angle_max, self.num_views, endpoint=False, dtype=np.float64
@@ -121,6 +130,32 @@ class InteriorRadon2D:
         proj_id = astra.create_projector(self.astra_proj_type, proj_geom, self._vol_geom)
         self._proj_cache[key] = proj_id
         return proj_id
+
+    def set_roi_center(self, cx: float, cy: float) -> None:
+        """Switch to an off-centre (eccentric) ROI of radius ``roi_radius_px``
+        centred at ``(cx, cy)`` pixels relative to the image centre.
+
+        The per-view detector window is obtained by forward-projecting the ROI
+        disk and keeping the bins its rays hit -- this realises the truncation
+        mask ``M`` of Eq. (1) directly, avoiding any detector sign-convention
+        assumptions. ``cx = cy = 0`` reproduces the central truncation. In this
+        mode forward/backward operate on full-width (``det_count``) masked
+        sinograms.
+        """
+        cx, cy = float(cx), float(cy)
+        c = self.image_size / 2.0
+        yy, xx = np.mgrid[0:self.image_size, 0:self.image_size]
+        disk = (((xx - (c + cx)) ** 2 + (yy - (c + cy)) ** 2)
+                <= self.roi_radius_px ** 2).astype(np.float32)
+        proj_id = self._make_projector(np.arange(self.num_views))
+        sino_id, sino = astra.create_sino(disk, proj_id)
+        try:
+            full = sino.copy()
+        finally:
+            astra.data2d.delete(sino_id)
+        self._ecc_mask = (full > 1e-3).astype(np.float32)
+        self._ecc_center = (cx, cy)
+        self._ecc = True
 
     def clear_cache(self) -> None:
         for pid in self._proj_cache.values():
@@ -154,6 +189,17 @@ class InteriorRadon2D:
         B = x.shape[0]
         x_np = x.detach().cpu().numpy().astype(np.float32)
 
+        if self._ecc:
+            mv = self._ecc_mask[view_ids_np]            # (V, det_count)
+            out = np.empty((B, 1, view_ids_np.size, self.det_count), dtype=np.float32)
+            for b in range(B):
+                sino_id, sino = astra.create_sino(x_np[b, 0], proj_id)
+                try:
+                    out[b, 0] = sino * mv
+                finally:
+                    astra.data2d.delete(sino_id)
+            return th.from_numpy(out).to(self.device).to(x.dtype)
+
         out = np.empty(
             (B, 1, view_ids_np.size, self.det_count_roi), dtype=np.float32
         )
@@ -186,9 +232,10 @@ class InteriorRadon2D:
 
         if p_trunc.ndim != 4 or p_trunc.shape[1] != 1:
             raise ValueError(f"Expected (B,1,V,Det), got {tuple(p_trunc.shape)}")
-        if p_trunc.shape[-1] != self.det_count_roi:
+        exp_det = self.det_count if self._ecc else self.det_count_roi
+        if p_trunc.shape[-1] != exp_det:
             raise ValueError(
-                f"det dim {self.det_count_roi} expected, got {p_trunc.shape[-1]}"
+                f"det dim {exp_det} expected, got {p_trunc.shape[-1]}"
             )
         if p_trunc.shape[-2] != view_ids_np.size:
             raise ValueError(
@@ -199,6 +246,17 @@ class InteriorRadon2D:
         p_np = p_trunc.detach().cpu().numpy().astype(np.float32)
 
         out = np.empty((B, 1, self.image_size, self.image_size), dtype=np.float32)
+        if self._ecc:
+            mv = self._ecc_mask[view_ids_np]            # (V, det_count)
+            for b in range(B):
+                rec_id, rec = astra.create_backprojection(
+                    (p_np[b, 0] * mv).astype(np.float32), proj_id)
+                try:
+                    out[b, 0] = rec
+                finally:
+                    astra.data2d.delete(rec_id)
+            return th.from_numpy(out).to(self.device).to(p_trunc.dtype)
+
         sino_pad = np.zeros((view_ids_np.size, self.det_count), dtype=np.float32)
         for b in range(B):
             sino_pad[:] = 0.0
@@ -228,9 +286,13 @@ class InteriorRadon2D:
         out = np.empty((B, 1, self.image_size, self.image_size), dtype=np.float32)
         sino_pad = np.zeros((view_ids_np.size, self.det_count), dtype=np.float32)
 
+        ecc_mv = self._ecc_mask[view_ids_np] if self._ecc else None
         for b in range(B):
             sino_pad[:] = 0.0
-            sino_pad[:, self._det_lo:self._det_hi] = p_np[b, 0]
+            if self._ecc:
+                sino_pad[:] = p_np[b, 0] * ecc_mv
+            else:
+                sino_pad[:, self._det_lo:self._det_hi] = p_np[b, 0]
 
             rec_id = astra.data2d.create("-vol", self._vol_geom, 0.0)
             sino_id = astra.data2d.create("-sino", astra.projector.projection_geometry(proj_id), sino_pad)

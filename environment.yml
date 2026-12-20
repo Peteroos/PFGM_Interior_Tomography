@@ -1,0 +1,25 @@
+# conda env create -f environment.yml   (creates the env "force-interior")
+#
+# TIGRE has no conda/PyPI wheel; build it after creating the env
+# (see "Environment" in README.md).
+name: force-interior
+channels:
+  - astra-toolbox
+  - nvidia
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - astra-toolbox=2.4.1          # truncated forward / back projection
+  - cuda-nvcc=12.1               # needed to build TIGRE against this env
+  - cython
+  - pip
+  - pip:
+      - torch==2.5.1
+      - torchvision==0.20.1      # dataset/mayo.py
+      - numpy==2.2.5
+      - scipy==1.15.3
+      - matplotlib==3.10.8
+      - pillow==12.1.1
+      - tqdm==4.67.3
+      - pydicom==3.0.2           # convert_dicom_to_npy.py, DICOM input in dataset/mayo.py

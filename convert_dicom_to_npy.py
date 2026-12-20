@@ -2,9 +2,7 @@
 """Convert Mayo LDCT DICOM (.IMA) files to .npy (HU, float32, 512x512).
 
 Usage:
-    python convert_dicom_to_npy.py \
-        --input_dir "/mnt/e/Data/MayoLDCT/Training_Image_Data/Training_Image_Data/1mm B30/FD_1mm/full_1mm" \
-        --output_dir ./data/mayo_npy
+    python convert_dicom_to_npy.py --input_dir <Mayo DICOM root> --output_dir ./data/mayo_npy
 """
 import argparse
 import glob
@@ -65,10 +63,8 @@ def main():
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument(
-        "--input_dir",
-        default="/mnt/e/Data/MayoLDCT/Training_Image_Data/Training_Image_Data/1mm B30/FD_1mm/full_1mm",
-    )
+    p.add_argument("--input_dir", required=True,
+                   help="root of the Mayo DICOM (.IMA/.dcm) files, one sub-folder per patient")
     p.add_argument("--output_dir", default="./data/mayo_npy")
     return p.parse_args()
 
