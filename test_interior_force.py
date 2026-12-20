@@ -16,7 +16,7 @@ step, Chambolle TV with lambda = 0.003 and 5 inner iterations, PFGM++ D = 2048,
 EMA weights of the prior.
 
 Writes per slice ``<patient>_<slice>.npz`` (``recon`` / ``ndct`` / ``x_init`` /
-``roi``, float32 HU) and ``<patient>_<slice>.png`` rendered in HU [-160, 250].
+``roi``, float32 HU) and ``<patient>_<slice>.png`` rendered in HU [-160, 240].
 
 Example:
     python test_interior_force.py --data_dir data/interior_r128_1e6 \

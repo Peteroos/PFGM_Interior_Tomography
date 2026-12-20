@@ -52,4 +52,4 @@ TV_ITER = 5                           # inner Chambolle iterations
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
-DISPLAY_WINDOW = (-160.0, 250.0)      # HU window of every written PNG
+DISPLAY_WINDOW = (-160.0, 240.0)      # HU window of every written PNG

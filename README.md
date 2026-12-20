@@ -79,30 +79,7 @@ Simulated scan, r = 128 px; only the warm start differs. Over 20 slices, ROI PSN
 
 ## Results
 
-On real scanner data at normal dose, FORCE-Interior has the best PSNR, SSIM and LPIPS at all three ROI radii.
-
-<table>
-  <thead>
-    <tr>
-      <th rowspan="2" align="left">Real scanner, normal dose</th>
-      <th colspan="3">PSNR ↑</th>
-      <th colspan="3">LPIPS ↓</th>
-    </tr>
-    <tr>
-      <th>r = 96</th><th>r = 128</th><th>r = 160</th>
-      <th>r = 96</th><th>r = 128</th><th>r = 160</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr><td>OS-SART</td><td align="right">22.84</td><td align="right">28.74</td><td align="right">34.60</td><td align="right">0.278</td><td align="right">0.247</td><td align="right">0.181</td></tr>
-    <tr><td>SART-TV</td><td align="right">22.93</td><td align="right">28.79</td><td align="right">34.90</td><td align="right">0.239</td><td align="right">0.212</td><td align="right">0.140</td></tr>
-    <tr><td>ROI-CT-CNN</td><td align="right">–</td><td align="right">28.12</td><td align="right">–</td><td align="right">–</td><td align="right">0.358</td><td align="right">–</td></tr>
-    <tr><td>DDS</td><td align="right">28.24</td><td align="right">30.69</td><td align="right">34.46</td><td align="right">0.301</td><td align="right">0.273</td><td align="right">0.225</td></tr>
-    <tr><td><strong>FORCE-Interior</strong></td><td align="right"><strong>28.89</strong></td><td align="right"><strong>31.84</strong></td><td align="right"><strong>35.58</strong></td><td align="right"><strong>0.189</strong></td><td align="right"><strong>0.172</strong></td><td align="right"><strong>0.127</strong></td></tr>
-  </tbody>
-</table>
-
-50 slices from five patients (TCIA LDCT-and-Projection-data), scored inside the ROI against the vendor full-dose reconstruction. ROI-CT-CNN was trained only for r = 128. SSIM, low dose and paired tests are in Table I of the [paper](https://arxiv.org/pdf/2607.14320). On simulated data, DDS is best at r = 160.
+On real scanner data at normal dose (50 slices from five patients, TCIA LDCT-and-Projection-data), FORCE-Interior has the best PSNR, SSIM and LPIPS at all three ROI radii; the numbers are in Table I of the [paper](https://arxiv.org/pdf/2607.14320). On simulated data, DDS is best at r = 160.
 
 <p align="center">
   <img src="assets/results-eccentric.webp" width="860" alt="Eccentric-ROI reconstructions on low-dose real scanner data for ROI radii 96, 128 and 160 px: NDCT, NDCT inside the ROI, OS-SART, SART-TV, DDS and FORCE-Interior, with zoomed insets"><br>
@@ -167,7 +144,7 @@ train_set = MayoDataset("data/mayo_npy", split="train", **augment_defaults())
 python test_interior_force.py --data_dir data/interior_r128_1e6 --result_dir results/force_interior
 ```
 
-Each slice gives a PNG of the ROI (HU [-160, 250]) and an `.npz` with float32 HU arrays `recon`, `ndct`, `x_init` and `roi`. `bash test_interior.sh data/mayo_npy` runs simulation and inference in one go.
+Each slice gives a PNG of the ROI (HU [-160, 240]) and an `.npz` with float32 HU arrays `recon`, `ndct`, `x_init` and `roi`. `bash test_interior.sh data/mayo_npy` runs simulation and inference in one go.
 
 The defaults in [`config.py`](config.py) are the paper's settings listed under [Method](#method); override them with `--steps`, `--t_start`, `--condition_iter`, `--condition_group` or `--lambda_tv`. In the paper, quality improved as `t_start` rose from 0.2 to 0.6 and dropped sharply at 0.8.
 
